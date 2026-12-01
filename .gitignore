@@ -221,3 +221,9 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Gmail export: secrets and personal data
+credentials.json
+client_secret*.json
+token.json
+cleaned_orders.txt

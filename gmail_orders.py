@@ -1,5 +1,3 @@
-"""Export purchase/order emails from Gmail to a cleaned plain-text file."""
-
 import argparse
 import base64
 import html
@@ -147,7 +145,6 @@ def decode_part(part, service, message_id):
     for h in part.get("headers", []):
         if h["name"].lower() == "content-type":
             header["Content-Type"] = h["value"]
-    # UTF-8 strict decoding rejects other encodings
     for charset in ("utf-8", header.get_content_charset()):
         try:
             if charset:
@@ -246,7 +243,6 @@ def export(service, max_results, output):
     if not blocks:
         print(f"Nothing to write; {output} left unchanged.")
         return 0
-    # Temp file + rename: an interrupted run never truncates the previous export (mode 0600).
     with tempfile.NamedTemporaryFile(
         "w",
         encoding="utf-8",

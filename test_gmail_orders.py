@@ -1,5 +1,3 @@
-"""Offline checks with a fake Gmail service: python -m unittest"""
-
 import base64
 import tempfile
 import unittest

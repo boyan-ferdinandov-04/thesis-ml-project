@@ -120,7 +120,7 @@ def html_to_text(markup):
 
 
 def decode_part(part, service, message_id):
-    """Return a MIME part's text, or "" if it is missing or cannot be decoded."""
+    """Returns a MIME part's text, or "" if it is missing or cannot be decoded."""
     body = part.get("body", {})
     data = body.get("data")
     try:

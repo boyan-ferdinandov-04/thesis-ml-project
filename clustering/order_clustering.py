@@ -38,9 +38,8 @@ WHITESPACE = re.compile(r"\s+")
 
 @dataclass(frozen=True)
 class Email:
-    """One exported email, with its envelope fields parsed out."""
 
-    index: int  # 1-based position in the input file
+    index: int
     date: str
     sender: str
     subject: str
@@ -50,7 +49,6 @@ class Email:
 
 @dataclass
 class SweepRow:
-    """One k in a K-Means sweep."""
 
     scope: str
     k: int
@@ -62,7 +60,6 @@ class SweepRow:
 
 
 def load_emails(path: Path, min_chars: int = 40) -> list[Email]:
-    """Split the export into emails, dropping empty and fragment records."""
     text = path.read_text(encoding="utf-8")
     emails: list[Email] = []
     for chunk in DELIMITER.split(text):
@@ -92,13 +89,11 @@ def load_emails(path: Path, min_chars: int = 40) -> list[Email]:
 
 
 def text_view(email: Email, scope: str, strip_urls: bool) -> str:
-    """Return the text a vectoriser should see for one email."""
     text = email.raw if scope == "full" else email.body
     return URL.sub(" ", text) if strip_urls else text
 
 
 def vectorise(texts: list[str], ngram_max: int) -> tuple[TfidfVectorizer, Any]:
-    """Fit the requested TF-IDF configuration and warn about empty rows."""
     vectorizer = TfidfVectorizer(
         max_df=0.8,
         min_df=2,
@@ -124,7 +119,6 @@ def run_sweep(
     k_max: int,
     search: str = "requested",
 ) -> tuple[list[SweepRow], dict[int, KMeans]]:
-    """Fit K-Means for every k in the range and score each partition."""
     rows: list[SweepRow] = []
     models: dict[int, KMeans] = {}
     n_samples = matrix.shape[0]
@@ -172,7 +166,6 @@ def plot_sweep(
     path: Path,
     title: str,
 ) -> None:
-    """Draw one silhouette curve per text view and mark each view's best k."""
     if not any(rows for _, rows in series):
         return
     fig, ax = plt.subplots(figsize=(8, 5))
@@ -203,10 +196,10 @@ def plot_sweep(
         )
     ax.set_xlabel("Number of clusters (k)")
     ax.set_ylabel("Silhouette score (cosine distance)")
-    ax.set_title(title)
+    ax.set_title(title, pad=12)
     ax.grid(alpha=0.3)
     ax.legend()
-    ax.margins(x=0.06)
+    ax.margins(x=0.06, y=0.12)
     fig.tight_layout()
     fig.savefig(path, dpi=150)
     plt.close(fig)
@@ -214,13 +207,11 @@ def plot_sweep(
 
 
 def sender_name(email: Email) -> str:
-    """Human-readable sender, without the address part."""
     name = email.sender.split("<", 1)[0].strip().strip('"').strip()
     return name or email.sender or "(unknown)"
 
 
 def snippet(text: str, limit: int) -> str:
-    """Collapse whitespace and cut on a word boundary."""
     text = WHITESPACE.sub(" ", text).strip()
     if len(text) <= limit:
         return text
@@ -237,7 +228,6 @@ def report_clusters(
     n_snippets: int,
     snippet_chars: int,
 ) -> None:
-    """Print sizes, top terms and centroid-nearest emails for each cluster."""
     terms = vectorizer.get_feature_names_out()
     centers = model.cluster_centers_
     labels = model.labels_
@@ -283,7 +273,6 @@ def write_cluster_csv(
     model: KMeans,
     snippet_chars: int,
 ) -> None:
-    """Map every email to its cluster, sorted by cluster then file order."""
     fieldnames = [
         "email_id",
         "cluster",
@@ -341,6 +330,65 @@ def write_scores_csv(path: Path, rows: list[SweepRow]) -> None:
     print(f"Saved sweep scores: {path}")
 
 
+def report_requested_k(
+    *,
+    outdir: Path,
+    emails: list[Email],
+    scope: str,
+    matrix,
+    vectorizer: TfidfVectorizer,
+    texts: list[str],
+    models: dict[int, KMeans],
+    ks: list[int],
+    top_terms: int,
+    n_snippets: int,
+    snippet_chars: int,
+) -> None:
+    valid = [k for k in ks if k < len(emails)]
+    for k in ks:
+        if k >= len(emails):
+            print(f"\nSkipped k={k} for text view '{scope}': need k < {len(emails)}.")
+    if not valid:
+        return
+
+    print(f"\n{'=' * 74}\nReported k values - text view '{scope}'\n{'=' * 74}")
+    print(
+        f"{'k':>3}  {'silhouette':>10}  {'clusters':>8}  {'singletons':>10}  "
+        f"{'min':>4}  {'median':>6}  {'max':>4}"
+    )
+    fitted_by_k: dict[int, KMeans] = {}
+    for k in valid:
+        fitted = models.get(k)
+        if fitted is None:
+            fitted = KMeans(n_clusters=k, random_state=42, n_init="auto").fit(matrix)
+        fitted_by_k[k] = fitted
+        sizes = np.bincount(fitted.labels_, minlength=k)
+        print(
+            f"{k:>3}  {silhouette_score(matrix, fitted.labels_, metric='cosine'):>10.4f}  "
+            f"{k:>8}  {int((sizes == 1).sum()):>10}  {int(sizes.min()):>4}  "
+            f"{float(np.median(sizes)):>6.1f}  {int(sizes.max()):>4}"
+        )
+
+    for k in valid:
+        print(f"\n{'-' * 74}\nCluster report: text view = {scope}, k = {k}\n{'-' * 74}")
+        report_clusters(
+            emails,
+            texts,
+            vectorizer,
+            matrix,
+            fitted_by_k[k],
+            top_terms,
+            n_snippets,
+            snippet_chars,
+        )
+        write_cluster_csv(
+            outdir / f"order_clusters_{scope}_k{k}.csv",
+            emails,
+            fitted_by_k[k],
+            snippet_chars,
+        )
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input", type=Path, default=DEFAULT_INPUT)
@@ -369,20 +417,35 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--k-diagnostic-max",
         type=int,
-        default=25,
+        default=None,
         help="if the best k sits at --k-max, probe up to this k as a diagnostic "
-        "(0 disables)",
+        "(default: 25, disabled when --k-max >= 25; 0 disables)",
     )
     parser.add_argument("--top-terms", type=int, default=12)
     parser.add_argument("--snippets", type=int, default=3)
     parser.add_argument("--snippet-chars", type=int, default=300)
+    parser.add_argument(
+        "--report-k",
+        type=int,
+        nargs="+",
+        default=None,
+        metavar="K",
+        help="also print full cluster reports and CSVs for these k values, "
+        "for every text view being evaluated",
+    )
     args = parser.parse_args(argv)
     if args.k_min < 2:
         parser.error("--k-min must be at least 2")
     if args.k_max <= args.k_min:
         parser.error("--k-max must be greater than --k-min")
-    if args.k_diagnostic_max and args.k_diagnostic_max < args.k_max:
-        parser.error("--k-diagnostic-max must be 0 or at least --k-max")
+    if args.k_diagnostic_max is None:
+        args.k_diagnostic_max = 25 if args.k_max < 25 else 0
+    if args.k_diagnostic_max and args.k_diagnostic_max <= args.k_max:
+        parser.error("--k-diagnostic-max must be 0 or greater than --k-max")
+    if args.report_k:
+        if any(k < 2 for k in args.report_k):
+            parser.error("--report-k values must be at least 2")
+        args.report_k = sorted(set(args.report_k))
     if args.top_terms < 1 or args.snippets < 1 or args.snippet_chars < 20:
         parser.error("counts must be positive and --snippet-chars at least 20")
     return args
@@ -475,6 +538,22 @@ def main(argv: list[str] | None = None) -> int:
 
     csv_path = args.outdir / "order_clusters.csv"
     write_cluster_csv(csv_path, emails, model, args.snippet_chars)
+
+    if args.report_k:
+        for report_scope in scopes:
+            report_requested_k(
+                outdir=args.outdir,
+                emails=emails,
+                scope=report_scope,
+                matrix=matrices[report_scope],
+                vectorizer=vectorizers[report_scope],
+                texts=texts_by_scope[report_scope],
+                models=models_by_scope[report_scope],
+                ks=args.report_k,
+                top_terms=args.top_terms,
+                n_snippets=args.snippets,
+                snippet_chars=args.snippet_chars,
+            )
 
     score_rows = list(all_rows)
     if (

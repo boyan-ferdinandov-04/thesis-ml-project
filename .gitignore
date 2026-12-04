@@ -231,3 +231,6 @@ cleaned_orders.txt
 # Clustering outputs: derived from personal email data
 clustering/*.csv
 clustering/*.png
+clustering/**/*.csv
+clustering/**/*.png
+clustering/**/*.log

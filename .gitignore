@@ -234,3 +234,4 @@ clustering/*.png
 clustering/**/*.csv
 clustering/**/*.png
 clustering/**/*.log
+*.csv

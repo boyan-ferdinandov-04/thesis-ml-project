@@ -95,7 +95,7 @@ POSITIVE_RULES: tuple[Rule, ...] = (
         "body",
         re.compile(
             r"(?:[$€£¥]|\b(?:BGN|EUR|USD|GBP|RON)\b)\s?\d[\d.,]*"
-            r"|\d[\d.,]*\s?(?:€|£|\$|лв\.?|BGN|EUR|USD|GBP)",
+            r"|(?<![\d.,])[.,]*+\d[\d.,]*+\s?(?:€|£|\$|лв\.?|BGN|EUR|USD|GBP)",
             re.IGNORECASE,
         ),
     ),

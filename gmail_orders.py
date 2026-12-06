@@ -1,10 +1,12 @@
 import argparse
 import base64
+import csv
 import html
 import os
 import re
 import sys
 import tempfile
+from collections import Counter
 from email.message import Message
 from pathlib import Path
 
@@ -17,13 +19,72 @@ from google_auth_oauthlib.flow import InstalledAppFlow
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 
+from email_filter import Decision, MessageRecord, classify
+
 SCOPES = ["https://www.googleapis.com/auth/gmail.readonly"]
 QUERY = (
     '("order confirmation" OR "thank you for your order" OR "receipt" OR "invoice" '
     'OR "purchase" OR "your order has been") -category:promotions'
 )
 MAX_RESULTS = 50
-RETRIES = 5  # the client library backs off exponentially on 429, rate-limit 403 and 5xx
+
+ORDER_TERMS = (
+    '"order confirmation"',
+    '"order confirmed"',
+    '"thank you for your order"',
+    '"your order"',
+    "receipt",
+    "invoice",
+    "confirmation",
+    "dispatched",
+    "shipped",
+    "shipment",
+    "delivery",
+    "ticket",
+    "bestellbestätigung",
+    "bestellung",
+    "rechnung",
+    "quittung",
+    "versand",
+    "versandbestätigung",
+    "lieferung",
+    "фактура",
+    "поръчка",
+    "квитанция",
+    '"касова бележка"',
+    "билет",
+)
+NEGATIVE_TERMS = (
+    '"terms of service"',
+    '"privacy policy"',
+    '"t&cs"',
+    "terms",
+    "review",
+    "feedback",
+    '"meet your expectations"',
+    "newsletter",
+    '"complete checkout"',
+    '"subscription access"',
+)
+
+BODY_TERMS = (
+    '"order confirmation"',
+    '"order confirmed"',
+    '"thank you for your order"',
+    '"your order"',
+    "receipt",
+    "invoice",
+    "bestellbestätigung",
+    "rechnung",
+    "quittung",
+    "фактура",
+    "поръчка",
+    "квитанция",
+    '"касова бележка"',
+)
+QUERY_MODES = ("legacy", "scoped", "union")
+DATE_BOUND = re.compile(r"^\d{4}/\d{2}/\d{2}$")
+RETRIES = 5  
 HERE = Path(__file__).resolve().parent
 API_ERRORS = (HttpError, httplib2.HttpLib2Error, OSError)
 
@@ -63,6 +124,46 @@ HIDDEN_STYLE = re.compile(
     r"(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden)", re.I
 )
 INVISIBLE_CHARS = re.compile("[­͏​-‏⁠﻿]")
+
+
+def _subject_group(terms):
+    return "subject:(" + " OR ".join(terms) + ")"
+
+
+def build_query(
+    mode="union", after=None, before=None, exclude_promotions=False
+):
+    """Build the Gmail search string for candidate generation.
+
+    ``legacy`` keeps the original query for before/after comparisons.
+    ``scoped`` restricts order terms to the subject and adds negative subject
+    terms.``email_filter.classify`` then removes the non-orders.
+    """
+    if mode not in QUERY_MODES:
+        raise ValueError(f"unknown query mode: {mode}")
+    if after and not DATE_BOUND.match(after):
+        raise ValueError("after must look like YYYY/MM/DD")
+    if before and not DATE_BOUND.match(before):
+        raise ValueError("before must look like YYYY/MM/DD")
+
+    if mode == "legacy":
+        parts = [QUERY]
+    else:
+        parts = [_subject_group(ORDER_TERMS)]
+        parts.append("-subject:(" + " OR ".join(NEGATIVE_TERMS) + ")")
+        if mode == "union":
+            parts[0] = (
+                f"(({parts[0]}) OR ({' OR '.join(BODY_TERMS)}))"
+            )
+
+    parts.extend(["-in:spam", "-in:trash"])
+    if exclude_promotions:
+        parts.append("-category:promotions")
+    if after:
+        parts.append(f"after:{after}")
+    if before:
+        parts.append(f"before:{before}")
+    return " ".join(parts)
 
 
 def get_service():
@@ -120,7 +221,6 @@ def html_to_text(markup):
 
 
 def decode_part(part, service, message_id):
-    """Returns a MIME part's text, or "" if it is missing or cannot be decoded."""
     body = part.get("body", {})
     data = body.get("data")
     try:
@@ -180,8 +280,9 @@ def extract_body(payload, service, message_id):
     return ""
 
 
-def search(service, max_results):
+def search(service, max_results, query=QUERY):
     ids, page_token = [], None
+    seen = set()
     while len(ids) < max_results:
         try:
             page = (
@@ -189,7 +290,7 @@ def search(service, max_results):
                 .messages()
                 .list(
                     userId="me",
-                    q=QUERY,
+                    q=query,
                     pageToken=page_token,
                     maxResults=min(500, max_results - len(ids)),
                 )
@@ -203,31 +304,118 @@ def search(service, max_results):
                 file=sys.stderr,
             )
             break
-        ids += [m["id"] for m in page.get("messages", [])]
+        for message in page.get("messages", []):
+            if message["id"] not in seen:
+                seen.add(message["id"])
+                ids.append(message["id"])
         page_token = page.get("nextPageToken")
         if not page_token:
             break
     return ids[:max_results]
 
 
-def format_email(message, service):
+def build_record(message, service):
     payload = message.get("payload", {})
-    headers = {h["name"].lower(): h["value"] for h in payload.get("headers", [])}
+    raw_headers = payload.get("headers", [])
+    headers = {h["name"].lower(): h["value"] for h in raw_headers}
     date, sender, subject = (
         " ".join(headers.get(name, "(unknown)").split())
         for name in ("date", "from", "subject")
     )
     body = extract_body(payload, service, message["id"]) or "(no readable body)"
-    return (
-        f"{'=' * 50}\nDATE: {date}\nFROM: {sender}\nSUBJECT: {subject}\n"
-        f"{'-' * 50}\n{body}\n{'=' * 50}\n"
+    return MessageRecord(
+        message_id=message.get("id", ""),
+        thread_id=message.get("threadId", ""),
+        date=date,
+        sender=sender,
+        subject=subject,
+        body=body,
+        headers=headers,
     )
 
 
-def export(service, max_results, output):
-    ids = search(service, max_results)
+def format_record(record):
+    return (
+        f"{'=' * 50}\nDATE: {record.date}\nFROM: {record.sender}\n"
+        f"SUBJECT: {record.subject}\n{'-' * 50}\n{record.body}\n{'=' * 50}\n"
+    )
+
+
+def format_email(message, service):
+    return format_record(build_record(message, service))
+
+
+def write_decisions(path, records, decisions):
+    fieldnames = [
+        "message_id",
+        "date",
+        "from",
+        "subject",
+        "score",
+        "reasons",
+        "snippet",
+    ]
+    with path.open("w", encoding="utf-8-sig", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fieldnames)
+        writer.writeheader()
+        for record, decision in zip(records, decisions, strict=True):
+            writer.writerow(
+                {
+                    "message_id": record.message_id,
+                    "date": record.date,
+                    "from": record.sender,
+                    "subject": record.subject,
+                    "score": decision.score,
+                    "reasons": "; ".join(
+                        f"{code} ({weight:+d})"
+                        for code, weight in decision.reasons
+                    ),
+                    "snippet": re.sub(r"\s+", " ", record.body).strip()[:200],
+                }
+            )
+    print(f"Saved filter report: {path} ({len(records)} rows)")
+
+
+def summarize_decisions(
+    kept: int, review: list[Decision], rejected: list[Decision]
+):
+    print(
+        f"Filter: kept {kept}, review {len(review)}, rejected {len(rejected)}"
+    )
+    for label, decisions in (("review", review), ("rejected", rejected)):
+        counts = Counter(
+            code for decision in decisions for code in decision.reason_codes
+        )
+        if counts:
+            print(
+                f"  {label} reasons: "
+                + ", ".join(f"{code}:{n}" for code, n in counts.most_common())
+            )
+
+
+def export(
+    service,
+    max_results,
+    output,
+    *,
+    query=QUERY,
+    filter_mode="off",
+    rejects_path=None,
+    review_path=None,
+    threshold=3,
+):
+    ids = search(service, max_results, query)
     print(f"Found {len(ids)} matching emails.")
+    if len(ids) >= max_results:
+        print(
+            f"  note: result cap reached ({max_results}); older matches were "
+            f"not downloaded.",
+            file=sys.stderr,
+        )
     blocks = []
+    kept_records = []
+    rejected_records, rejected_decisions = [], []
+    review_records, review_decisions = [], []
     for number, message_id in enumerate(ids, 1):
         try:
             message = (
@@ -236,10 +424,41 @@ def export(service, max_results, output):
                 .get(userId="me", id=message_id, format="full")
                 .execute(num_retries=RETRIES)
             )
-            blocks.append(format_email(message, service))
-            print(f"  [{number}/{len(ids)}] ok")
-        except Exception as e:  # one bad email must not lose the rest
+            if filter_mode == "off":
+                blocks.append(format_email(message, service))
+                print(f"  [{number}/{len(ids)}] ok")
+            else:
+                record = build_record(message, service)
+                decision = classify(record, threshold)
+                if decision.verdict == "keep":
+                    blocks.append(format_record(record))
+                    kept_records.append(record)
+                    print(f"  [{number}/{len(ids)}] keep")
+                elif decision.verdict == "review":
+                    review_records.append(record)
+                    review_decisions.append(decision)
+                    print(
+                        f"  [{number}/{len(ids)}] review (score {decision.score}: "
+                        f"{', '.join(decision.reason_codes)})"
+                    )
+                else:
+                    rejected_records.append(record)
+                    rejected_decisions.append(decision)
+                    print(f"  [{number}/{len(ids)}] reject (score {decision.score})")
+        except Exception as e: 
             print(f"  [{number}/{len(ids)}] skipped {message_id}: {e}", file=sys.stderr)
+    if filter_mode != "off":
+        summarize_decisions(
+            len(kept_records), review_decisions, rejected_decisions
+        )
+        if rejects_path and rejected_records:
+            write_decisions(rejects_path, rejected_records, rejected_decisions)
+        elif rejects_path:
+            print(f"No rejected emails; {rejects_path} left unchanged.")
+        if review_path and review_records:
+            write_decisions(review_path, review_records, review_decisions)
+        elif review_path:
+            print(f"No emails in review band; {review_path} left unchanged.")
     if not blocks:
         print(f"Nothing to write; {output} left unchanged.")
         return 0
@@ -260,11 +479,90 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--max-results", type=int, default=MAX_RESULTS)
     parser.add_argument("--output", type=Path, default=HERE / "cleaned_orders.txt")
+    parser.add_argument(
+        "--query-mode",
+        choices=QUERY_MODES,
+        default="union",
+        help="candidate query: legacy, subject-scoped, or scoped+broad (default)",
+    )
+    parser.add_argument("--after", metavar="YYYY/MM/DD", help="only newer mail")
+    parser.add_argument("--before", metavar="YYYY/MM/DD", help="only older mail")
+    parser.add_argument(
+        "--exclude-promotions",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="add -category:promotions (default: off, to keep receipts filed there)",
+    )
+    parser.add_argument(
+        "--query", help="override the generated Gmail query entirely"
+    )
+    parser.add_argument(
+        "--print-query", action="store_true", help="print the Gmail query and exit"
+    )
+    parser.add_argument(
+        "--count-only",
+        action="store_true",
+        help="report how many messages match without downloading them",
+    )
+    parser.add_argument(
+        "--filter",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="drop non-order messages using email_filter (default: on)",
+    )
+    parser.add_argument(
+        "--filter-threshold",
+        type=int,
+        default=3,
+        help="minimum classifier score to keep a message (default: 3)",
+    )
+    parser.add_argument(
+        "--rejects",
+        type=Path,
+        default=HERE / "rejected_orders.csv",
+        help="CSV audit log for rejected messages",
+    )
+    parser.add_argument(
+        "--review",
+        type=Path,
+        default=HERE / "review_orders.csv",
+        help="CSV audit log for the uncertain review band",
+    )
     args = parser.parse_args()
     if args.max_results < 1:
         parser.error("--max-results must be at least 1")
     try:
-        export(get_service(), args.max_results, args.output)
+        query = args.query or build_query(
+            args.query_mode,
+            after=args.after,
+            before=args.before,
+            exclude_promotions=args.exclude_promotions,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
+    if args.print_query:
+        print(query)
+        return
+
+    try:
+        service = get_service()
+        if args.count_only:
+            ids = search(service, args.max_results, query)
+            print(
+                f"{len(ids)} matching message(s) "
+                f"(cap {args.max_results})."
+            )
+            return
+        export(
+            service,
+            args.max_results,
+            args.output,
+            query=query,
+            filter_mode="on" if args.filter else "off",
+            rejects_path=args.rejects if args.filter else None,
+            review_path=args.review if args.filter else None,
+            threshold=args.filter_threshold,
+        )
     except (GoogleAuthError, *API_ERRORS) as e:
         sys.exit(f"Gmail request failed: {e}")
 
